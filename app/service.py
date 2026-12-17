@@ -339,36 +339,48 @@ class BotService:
 
     async def message(self, update, context):
         user, msg = update.effective_user, update.effective_message
-        if not user or user.is_bot or not msg:
+        if not user or user.is_bot or not msg or not msg.text:
             return
         admin = user.id in self.settings.admin_ids
-        if not admin:
-            score, grade, reasons, optout = classify(msg.text)
-            grade = self.db.record_lead(user.id, user.username, msg.text, score, grade, reasons, optout)
-            # D is recorded only: no reply, notification or proactive outreach.
-            if grade == 'D':
-                return
-            match = re.search(r'\\bFF[- ]?(\\d{1,6})\\b', msg.text or '', re.I)
-            vehicle_code = ('FF-' + match.group(1).zfill(5)) if match else ''
-            self.db.record_lead_message(user.id, 'in', msg.text or '')
-            crm_grade = self.db.upsert_lead(user.id, user.username or '', user.first_name or '',
-                                            user.language_code or '', vehicle_code, msg.text or '')
-            if crm_grade in ('A+', 'A') and self.settings.admin_ids:
-                vehicle_note = (' | ' + vehicle_code) if vehicle_code else ''
-                alert = f'🔥 Новый лид {crm_grade}{vehicle_note}\\n@{user.username or "-"} | ID {user.id}\\n{(msg.text or "")[:700]}'
-                for admin_id in self.settings.admin_ids:
-                    try:
-                        await context.bot.send_message(chat_id=admin_id, text=alert)
-                    except Exception as exc:
-                        log.warning('Lead alert failed: %s', type(exc).__name__)
+        if admin:
+            return
+
+        score, grade, reasons, optout = classify(msg.text)
+        grade = self.db.record_lead(user.id, user.username, msg.text, score, grade, reasons, optout)
+        # D is recorded only: no reply, notification or proactive outreach.
+        if grade == 'D':
+            return
+
+        match = re.search(r'\\bFF[- ]?(\\d{1,6})\\b', msg.text or '', re.I)
+        vehicle_code = ('FF-' + match.group(1).zfill(5)) if match else ''
+        self.db.record_lead_message(user.id, 'in', msg.text or '')
+        crm_grade = self.db.upsert_lead(user.id, user.username or '', user.first_name or '',
+                                        user.language_code or '', vehicle_code, msg.text or '')
+
         stock = self.db.catalog('stock', self.settings.stock_text)
         prices = self.db.catalog('price', self.settings.price_text)
-        if not admin and vehicle_code:
+        if vehicle_code:
             vehicle = self.db.vehicle(vehicle_code)
             if vehicle and vehicle.status == 'available':
                 stock = vehicle_code + ': ' + vehicle.facts + '\\n' + stock
-        reply = await self.content.sales_reply(msg.text, stock, prices)
-        sent = await context.bot.send_message(chat_id=update.effective_chat.id, text=reply)
-        if not admin:
-            self.db.record_lead_message(user.id, 'out', reply)
-        log.info('AI sales reply sent: chat_id=%s; admin=%s; message_id=%s', update.effective_chat.id, admin, sent.message_id)
+
+        # AI prepares a draft for the sales team. It is never sent to the customer automatically.
+        draft = await self.content.sales_reply(msg.text, stock, prices)
+        if not self.settings.admin_ids:
+            log.warning('Lead received but no ADMIN_USER_IDS configured; draft was not sent')
+            return
+
+        vehicle_note = (' | ' + vehicle_code) if vehicle_code else ''
+        alert = (
+            f'📝 Новый лид {crm_grade}{vehicle_note} · AI-ЧЕРНОВИК, НЕ ОТПРАВЛЕН\\n'
+            f'@{user.username or "-"} | ID {user.id}\\n'
+            f'Сообщение клиента: {(msg.text or "")[:700]}\\n\\n'
+            f'Предлагаемый ответ (требует подтверждения):\\n{draft[:2500]}\\n\\n'
+            f'CRM: откройте карточку клиента и проверьте ответ перед отправкой.'
+        )
+        for admin_id in self.settings.admin_ids:
+            try:
+                await context.bot.send_message(chat_id=admin_id, text=alert)
+            except Exception as exc:
+                log.warning('Lead draft notification failed: %s', type(exc).__name__)
+        log.info('AI sales reply drafted for approval only: user_id=%s; grade=%s', user.id, crm_grade)
