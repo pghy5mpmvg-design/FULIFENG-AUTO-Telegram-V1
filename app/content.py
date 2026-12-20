@@ -234,8 +234,8 @@ class ContentGenerator:
                     'as a draft for manual review, not an instruction to send.'
                 ),
                 input=(
-                    f'Lead type: {prospect.prospect_type}\\nName/title: {prospect.name}\\nCity: {prospect.city}\\n'
-                    f'Website: {prospect.website}\\nPublic source excerpt: {prospect.source_excerpt}\\n'
+                    f'Lead type: {prospect.prospect_type}\nName/title: {prospect.name}\nCity: {prospect.city}\n'
+                    f'Website: {prospect.website}\nPublic source excerpt: {prospect.source_excerpt}\n'
                     f'Source URL: {prospect.source_url}'
                 ),
                 max_output_tokens=250,
