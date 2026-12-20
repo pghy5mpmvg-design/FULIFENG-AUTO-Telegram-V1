@@ -1,7 +1,7 @@
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
-from sqlalchemy import BigInteger, Boolean, DateTime, Integer, String, Text, create_engine, select
+from sqlalchemy import BigInteger, Boolean, DateTime, Integer, String, Text, create_engine, select, func
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
 
@@ -122,6 +122,26 @@ class CommandEvent(Base):
     command: Mapped[str] = mapped_column(String(30))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
+
+
+
+class Prospect(Base):
+    __tablename__ = 'prospects'
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    dedupe_key: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    name: Mapped[str] = mapped_column(String(250), default='')
+    prospect_type: Mapped[str] = mapped_column(String(40), default='dealer_importer')
+    city: Mapped[str] = mapped_column(String(120), default='')
+    website: Mapped[str] = mapped_column(String(300), default='')
+    source_url: Mapped[str] = mapped_column(Text, default='')
+    source_excerpt: Mapped[str] = mapped_column(Text, default='')
+    summary: Mapped[str] = mapped_column(Text, default='')
+    score: Mapped[int] = mapped_column(Integer, default=0)
+    grade: Mapped[str] = mapped_column(String(10), default='C')
+    status: Mapped[str] = mapped_column(String(20), default='new')
+    outreach_draft: Mapped[str] = mapped_column(Text, default='')
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=now)
 
 class Database:
     def __init__(self, url):
@@ -448,6 +468,49 @@ class Database:
     def leads(self, limit=100):
         with self.session() as s:
             return s.scalars(select(Lead).order_by(Lead.updated_at.desc()).limit(limit)).all()
+
+
+    def upsert_prospect(self, data):
+        with self.session.begin() as s:
+            row = s.scalar(select(Prospect).where(Prospect.dedupe_key == data['dedupe_key']))
+            created = row is None
+            if row is None:
+                row = Prospect(dedupe_key=data['dedupe_key'])
+                s.add(row)
+            for key in ('name','prospect_type','city','website','source_url','source_excerpt','summary','score','grade'):
+                if key in data and (created or key != 'status'):
+                    setattr(row, key, data[key])
+            row.updated_at = now()
+            return created
+
+    def prospects(self, limit=100):
+        with self.session() as s:
+            return s.scalars(select(Prospect).order_by(Prospect.score.desc(), Prospect.updated_at.desc()).limit(limit)).all()
+
+    def prospect(self, prospect_id):
+        with self.session() as s:
+            return s.get(Prospect, int(prospect_id))
+
+    def update_prospect(self, prospect_id, status=None, outreach_draft=None):
+        with self.session.begin() as s:
+            row = s.get(Prospect, int(prospect_id))
+            if not row:
+                return False
+            if status in ('new','reviewed','contacted','rejected'):
+                row.status = status
+            if outreach_draft is not None:
+                row.outreach_draft = outreach_draft[:4000]
+            row.updated_at = now()
+            return True
+
+    def prospect_count(self):
+        with self.session() as s:
+            return s.scalar(select(func.count()).select_from(Prospect)) or 0
+
+    def prospect_count_today(self):
+        start = now().replace(hour=0, minute=0, second=0, microsecond=0)
+        with self.session() as s:
+            return s.scalar(select(func.count()).select_from(Prospect).where(Prospect.created_at >= start)) or 0
 
     def garage_stats(self):
         with self.session() as s:
