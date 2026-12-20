@@ -212,6 +212,40 @@ class ContentGenerator:
             log.warning('Sales AI fallback: %s', type(exc).__name__)
             return fallback
 
+
+    async def prospect_outreach_draft(self, prospect):
+        fallback = (
+            'Здравствуйте! Мы представляем FULIFENG AUTO, поставщика автомобилей из Китая. '
+            'Подскажите, пожалуйста, рассматриваете ли вы сотрудничество по поставке новых или подержанных автомобилей? '
+            'Можем направить актуальные варианты и условия после уточнения вашего интереса.'
+        )
+        if not self.client:
+            return fallback
+        try:
+            response = await self._responses_create(
+                'prospect_outreach',
+                model=self.settings.openai_model,
+                instructions=(
+                    'You write a first-contact Russian business message for FULIFENG AUTO, a China-based vehicle supplier. '
+                    'Use only facts in the supplied public source excerpt. Do not claim the prospect imports cars, wants to buy, '
+                    'or has a particular budget unless the source explicitly says so. Do not invent prices, stock, delivery, '
+                    'customs, warranties, or company facts. Keep it polite, brief (under 500 characters), transparent, '
+                    'and ask one relevant question. If the source does not establish a contact permission, label the text '
+                    'as a draft for manual review, not an instruction to send.'
+                ),
+                input=(
+                    f'Lead type: {prospect.prospect_type}\nName/title: {prospect.name}\nCity: {prospect.city}\n'
+                    f'Website: {prospect.website}\nPublic source excerpt: {prospect.source_excerpt}\n'
+                    f'Source URL: {prospect.source_url}'
+                ),
+                max_output_tokens=250,
+                store=False,
+            )
+            return response.output_text.strip()[:3900] or fallback
+        except Exception as exc:
+            log.warning('Prospect draft fallback: %s', type(exc).__name__)
+            return fallback
+
     async def lead_followup_suggestions(self, lead, vehicle_facts=''):
         base = (
             f'Клиент: {lead.first_name or ""}; последний запрос: {lead.last_message or ""}; '

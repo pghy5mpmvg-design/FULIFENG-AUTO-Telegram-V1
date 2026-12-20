@@ -16,6 +16,7 @@ from sqlalchemy import text
 from .config import Settings
 from .database import Database
 from .service import BotService
+from .prospecting import search_public_prospects
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s %(message)s')
 # HTTP libraries can include Telegram's token-bearing URL in logs.
@@ -64,6 +65,73 @@ def create_app(settings=None):
             raise HTTPException(status_code=401, detail='Unauthorized', headers={'WWW-Authenticate':'Basic'})
         return credentials.username
 
+
+    
+
+    @app.get('/prospects', response_class=HTMLResponse)
+    def prospects(_=Depends(garage_auth)):
+        rows = app.state.db.prospects(100)
+        total = app.state.db.prospect_count()
+        ready = bool(os.getenv('TAVILY_API_KEY', '').strip())
+        body = ''
+        for p in rows:
+            source = escape(p.source_url or '', quote=True)
+            draft = escape(p.outreach_draft or '', quote=True)
+            status_options = ''.join(
+                f'<option value="{v}" {"selected" if p.status == v else ""}>{label}</option>'
+                for v, label in [('new','待审核'),('reviewed','已审核'),('contacted','已联系'),('rejected','不合格')]
+            )
+            body += f"""<tr><td><b>{p.score}/100 · {escape(p.grade)}</b><br>{escape(p.prospect_type)}</td>
+            <td><b>{escape(p.name)}</b><br>{escape(p.city or '地区待核实')}<br><small>{escape(p.website or '')}</small></td>
+            <td>{escape((p.summary or p.source_excerpt or '')[:360])}</td>
+            <td><a href="{source}" target="_blank" rel="noopener noreferrer">查看公开来源</a><br><small>{escape(p.created_at.strftime('%Y-%m-%d %H:%M'))}</small></td>
+            <td><form method="post" action="/prospects/{p.id}/status"><select name="status">{status_options}</select><button>保存状态</button></form>
+            <form method="post" action="/prospects/{p.id}/draft"><button>AI生成俄语开发草稿</button></form>
+            <textarea rows="5" readonly>{draft}</textarea></td></tr>"""
+        return f"""<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+        <title>FULIFENG AUTO 公开客户线索</title><style>body{{font-family:Arial;max-width:1250px;margin:28px auto;padding:0 16px}}table{{width:100%;border-collapse:collapse}}td,th{{padding:10px;border-bottom:1px solid #ddd;text-align:left;vertical-align:top}}textarea{{width:100%;box-sizing:border-box}}button,select{{padding:8px;margin:4px 0}}.note{{padding:12px;background:#f5f5f5;border-radius:8px}}</style></head><body>
+        <h1>FULIFENG AUTO · 公开客户线索</h1><p><a href="/garage-dashboard">← 运营控制台</a>　<a href="/crm">Telegram CRM</a></p>
+        <p class="note">线索来自公开网页，只保存企业/公开商业信息和来源链接。系统不会自动私信或发送邮件；请先核验来源和联系权限，再人工决定下一步。</p>
+        <p>已收集线索：<b>{total}</b>　Tavily：<b>{'已配置' if ready else '未配置'}</b>　每日新增上限：{max(1, min(20, int(os.getenv('LEAD_DISCOVERY_DAILY_LIMIT', '20') or '20')))}</p>
+        <form method="post" action="/prospects/search"><button {'disabled' if not ready else ''}>搜索俄罗斯经销商、进口商及公开采购需求（最多20条）</button></form>
+        <table><tr><th>评分</th><th>公司 / 线索</th><th>公开信息摘要</th><th>来源</th><th>审核与草稿</th></tr>{body or '<tr><td colspan="5">暂无线索。点击上方按钮开始首次搜索。</td></tr>'}</table></body></html>"""
+
+    @app.post('/prospects/search', response_class=HTMLResponse)
+    async def prospects_search(_=Depends(garage_auth)):
+        api_key = os.getenv('TAVILY_API_KEY', '').strip()
+        if not api_key:
+            return HTMLResponse('TAVILY_API_KEY 尚未进入当前运行环境。请先完成 Railway 待提交变更。', status_code=503)
+        daily_limit = max(1, min(20, int(os.getenv('LEAD_DISCOVERY_DAILY_LIMIT', '20') or '20')))
+        remaining = max(0, daily_limit - app.state.db.prospect_count_today())
+        if remaining <= 0:
+            return HTMLResponse('今天已达到线索新增上限。', status_code=429)
+        try:
+            candidates, usage = await search_public_prospects(api_key, remaining)
+            added = 0
+            for item in candidates:
+                if app.state.db.upsert_prospect(item):
+                    added += 1
+            return RedirectResponse('/prospects', status_code=303)
+        except Exception as exc:
+            logging.getLogger(__name__).warning('Prospect discovery failed: %s', type(exc).__name__)
+            return HTMLResponse('搜索暂时失败：' + escape(type(exc).__name__), status_code=502)
+
+    @app.post('/prospects/{prospect_id}/draft')
+    async def prospect_draft(prospect_id: int, _=Depends(garage_auth)):
+        prospect = app.state.db.prospect(prospect_id)
+        if not prospect:
+            return HTMLResponse('线索不存在', status_code=404)
+        draft = await app.state.service.content.prospect_outreach_draft(prospect)
+        app.state.db.update_prospect(prospect_id, outreach_draft=draft, status='reviewed')
+        return RedirectResponse('/prospects', status_code=303)
+
+    @app.post('/prospects/{prospect_id}/status')
+    def prospect_status(prospect_id: int, status: str = Form(...), _=Depends(garage_auth)):
+        if status not in ('new', 'reviewed', 'contacted', 'rejected'):
+            return HTMLResponse('状态无效', status_code=400)
+        if not app.state.db.update_prospect(prospect_id, status=status):
+            return HTMLResponse('线索不存在', status_code=404)
+        return RedirectResponse('/prospects', status_code=303)
 
     @app.get('/crm', response_class=HTMLResponse)
     def crm(_=Depends(garage_auth)):
@@ -185,7 +253,7 @@ def create_app(settings=None):
         global_enabled = app.state.db.get('paused') == 'false'
         return f"""<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>FULIFENG AUTO 运营控制台</title>
         <style>body{{font-family:Arial;max-width:1180px;margin:30px auto;padding:0 16px}}.stats{{display:grid;grid-template-columns:repeat(auto-fit,minmax(135px,1fr));gap:12px}}.box{{padding:18px;border:1px solid #ddd;border-radius:12px}}.n{{font-size:30px;font-weight:bold}}.ok{{background:#eef9ee}}.warn{{background:#fff8e6}}table{{width:100%;border-collapse:collapse;margin-top:16px}}td,th{{padding:9px;border-bottom:1px solid #ddd;text-align:left}}a{{text-decoration:none}}.actions a{{display:inline-block;padding:10px 14px;border:1px solid #ccc;border-radius:8px;margin:4px}}</style></head><body>
-        <h1>FULIFENG AUTO 运营控制台</h1><p class="actions"><a href="/garage">🚘 车辆车库</a><a href="/garage/batch">📥 批量库存</a><a href="/garage/batch-photos">🖼 批量照片</a><a href="/garage/auto-schedule">⏱ 自动排期</a><a href="/crm">👥 客户 CRM</a></p>
+        <h1>FULIFENG AUTO 运营控制台</h1><p class="actions"><a href="/garage">🚘 车辆车库</a><a href="/garage/batch">📥 批量库存</a><a href="/garage/batch-photos">🖼 批量照片</a><a href="/garage/auto-schedule">⏱ 自动排期</a><a href="/crm">👥 客户 CRM</a><a href="/prospects">🔎 公开线索搜索</a></p>
         <div class="stats"><div class="box">总库存<div class="n">{s['total']}</div></div><div class="box">在售<div class="n">{s['available']}</div></div><div class="box">今日计划<div class="n">{len(today_planned)}</div></div><div class="box">今日已发布<div class="n">{s['sent_today']}</div></div><div class="box">等待自动投放<div class="n">{s['auto']}</div></div><div class="box warn">未排期<div class="n">{len(ready_unscheduled)}</div></div><div class="box warn">缺照片<div class="n">{len(no_photo)}</div></div><div class="box warn">缺文案<div class="n">{len(no_caption)}</div></div></div>
         <h2>系统状态</h2><p>Telegram Bot：<b>{'运行中' if bot_ok else '未运行/启动中'}</b>　调度器：<b>{'运行中' if scheduler_ok else '未运行'}</b>　自动投放总开关：<b>{'已开启' if global_enabled else '已暂停'}</b>　时区：{escape(settings.timezone)}　当前：{now_local:%Y-%m-%d %H:%M}</p>
         <h2>⚠️ 库存异常 / 待处理</h2><table><tr><th>车辆</th><th>问题</th><th>信息</th></tr>{issue_rows or '<tr><td colspan=3>当前没有库存异常</td></tr>'}</table>
